@@ -1,0 +1,190 @@
+"""Stub 网关验证真实角色调用链、感知边界与动作模式，不触发模型请求。"""
+import unittest
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock, patch
+
+from tracecart_common.agent_registry import AGENTS
+from tracecart_common.heterogeneous_engine import run_heterogeneous_loop, _plan_steps
+from tracecart_common.observations import PageObservation, observe_page
+from tracecart_common.prompts import task_prompt
+from tracecart_common.v2 import runner_version
+from tracecart_common.visual_engine import run_visual_loop
+
+
+class AgentTopologyTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        # 此套件验证感知/角色协议，业务完成自检由test_goal_progress单独验证。
+        for module in ["visual_engine", "heterogeneous_engine"]:
+            guard = patch(f"tracecart_common.{module}.CompareProgress")
+            instance = guard.start().return_value
+            instance.rejection.return_value = None
+            instance.describe.return_value = "自己的页面记录"
+            self.addCleanup(guard.stop)
+        driver = patch("tracecart_common.heterogeneous_engine.create_async_humanized_input", new=AsyncMock())
+        self.human = driver.start().return_value
+        self.addCleanup(driver.stop)
+        self.case = SimpleNamespace(task_type="compare", prompt="比较三件电脑商品")
+        self.config = SimpleNamespace(max_steps=4, viewport_width=1440, viewport_height=900,
+                                      humanization_profile=Mock(), humanization_seed=None, discovery_preference="browse", curious_browsing=True)
+        self.recorder = Mock()
+        self.observation = PageObservation(b"png", "商品页面", "商城", "https://shop.test/category")
+
+    async def test_semantic_uses_no_image_and_drives_the_pointer(self):
+        gateway = SimpleNamespace(complete_json=AsyncMock(side_effect=[
+            {"action": "click_element", "index": 1},
+            {"action": "finish", "status": "succeeded", "reason": "三件不同商品已比较"},
+        ]))
+        with patch("tracecart_common.heterogeneous_engine.observe_page", new=AsyncMock(return_value=self.observation)) as observe, \
+                patch("tracecart_common.heterogeneous_engine.execute_action", new=AsyncMock()) as execute:
+            result = await run_heterogeneous_loop(Mock(), self.case, self.config, gateway, self.recorder, mode="semantic")
+        self.assertEqual(result.actions, 1)
+        self.assertTrue(all(not call.kwargs["capture_screenshot"] for call in observe.await_args_list))
+        self.assertTrue(all(call.kwargs["image_png"] is None for call in gateway.complete_json.await_args_list))
+        self.assertIs(execute.await_args.args[3], self.human)
+
+    async def test_hybrid_plans_then_uses_image_only_after_action_error(self):
+        gateway = SimpleNamespace(complete_json=AsyncMock(side_effect=[
+            {"action": "plan", "steps": ["打开并比较不同商品"]},
+            {"action": "click_element", "index": 1},
+            {"action": "click", "x": 30, "y": 40},
+            {"action": "finish", "status": "succeeded", "reason": "完成"},
+        ]))
+        with patch("tracecart_common.heterogeneous_engine.observe_page", new=AsyncMock(return_value=self.observation)) as observe, \
+                patch("tracecart_common.heterogeneous_engine.execute_action", new=AsyncMock(side_effect=[ValueError("stale locator"), "OK"])):
+            result = await run_heterogeneous_loop(Mock(), self.case, self.config, gateway, self.recorder, mode="hybrid")
+        self.assertEqual(result.status, "succeeded")
+        self.assertEqual([call.kwargs["capture_screenshot"] for call in observe.await_args_list], [False, True, False])
+        calls = gateway.complete_json.await_args_list
+        self.assertIn("工作流规划者", calls[0].kwargs["system"])
+        for call in calls[:2]:
+            self.assertIn("先核对当前可见的商品列表", call.kwargs["system"])
+            self.assertIn("找不到时，才考虑输入并提交搜索", call.kwargs["system"])
+            self.assertIn("对比商品之间", call.kwargs["user"])
+            self.assertIn("不为了自由浏览离开购物车或结算", call.kwargs["user"])
+            self.assertIn("可选分支", call.kwargs["user"])
+        self.assertEqual(calls[2].kwargs["image_png"], b"png")
+        self.assertIn("当前工作流子目标", calls[1].kwargs["user"])
+
+    async def test_multi_reviewer_rejects_then_executor_continues(self):
+        plan = {"action": "plan", "goal": "核对三件实际商品"}
+        finish = {"action": "finish", "status": "succeeded", "reason": "完成比较"}
+        gateway = SimpleNamespace(complete_json=AsyncMock(side_effect=[
+            plan, finish, {"action": "review", "approved": False, "reason": "尚缺第三件"},
+            plan, {"action": "click_element", "index": 1},
+            finish, {"action": "review", "approved": True, "reason": "已核对"},
+        ]))
+        with patch("tracecart_common.heterogeneous_engine.observe_page", new=AsyncMock(return_value=self.observation)), \
+                patch("tracecart_common.heterogeneous_engine.execute_action", new=AsyncMock()) as execute:
+            result = await run_heterogeneous_loop(Mock(), self.case, self.config, gateway, self.recorder, mode="multi")
+        self.assertEqual(result.steps, 3)
+        execute.assert_awaited_once()
+        systems = [call.kwargs["system"] for call in gateway.complete_json.await_args_list]
+        self.assertEqual(sum("独立购物结果复核者" in system for system in systems), 2)
+        self.assertEqual(sum("购物任务规划者" in system for system in systems), 2)
+        self.assertIn("尚缺第三件", gateway.complete_json.await_args_list[3].kwargs["user"])
+
+    async def test_semantic_observation_does_not_capture_screenshot(self):
+        page = Mock()
+        page.screenshot = AsyncMock()
+        page.evaluate = AsyncMock(return_value={"elements": [], "title": "商店",
+                                                "url": "https://shop.test/products", "text": "商品名称"})
+        observation = await observe_page(page, include_text=True, include_interactables=True, capture_screenshot=False)
+        page.screenshot.assert_not_awaited()
+        self.assertEqual(observation.screenshot, b"")
+        self.assertEqual(observation.visible_text, "商品名称")
+
+    async def test_past_visible_product_and_real_wait_survive_navigation(self):
+        pages = [
+            PageObservation(b"", "商品：Alpha 键盘", "详情", "https://shop.test/product/alpha"),
+            PageObservation(b"", "商品：Alpha 键盘", "详情", "https://shop.test/product/alpha"),
+            PageObservation(b"", "商品：Beta 鼠标", "详情", "https://shop.test/product/beta"),
+        ]
+        gateway = SimpleNamespace(complete_json=AsyncMock(side_effect=[
+            {"action": "wait", "seconds": 5},
+            {"action": "click_element", "index": 1},
+            {"action": "finish", "status": "succeeded", "reason": "完成"},
+        ]))
+        with patch("tracecart_common.heterogeneous_engine.observe_page", new=AsyncMock(side_effect=pages)), \
+                patch("tracecart_common.heterogeneous_engine.execute_action", new=AsyncMock()):
+            await run_heterogeneous_loop(Mock(), self.case, self.config, gateway, self.recorder, mode="semantic")
+        final_input = gateway.complete_json.await_args_list[-1].kwargs["user"]
+        self.assertIn("Alpha 键盘", final_input)
+        self.assertIn("Beta 鼠标", final_input)
+        self.assertIn("实际等待 5.0 秒", final_input)
+
+    async def test_hybrid_completed_plan_is_not_automatically_replanned(self):
+        gateway = SimpleNamespace(complete_json=AsyncMock(side_effect=[
+            {"action": "plan", "steps": ["核对任务完成"]},
+            {"action": "advance", "reason": "已核对页面"},
+            {"action": "finish", "status": "succeeded", "reason": "完成"},
+        ]))
+        with patch("tracecart_common.heterogeneous_engine.observe_page", new=AsyncMock(return_value=self.observation)):
+            result = await run_heterogeneous_loop(Mock(), self.case, self.config, gateway, self.recorder, mode="hybrid")
+        self.assertEqual(result.status, "succeeded")
+        self.assertEqual(gateway.complete_json.await_count, 3)
+        self.assertIn("工作流子目标均已报告完成", gateway.complete_json.await_args_list[-1].kwargs["user"])
+
+    async def test_visual_retains_model_notes_without_dom_text(self):
+        page = Mock()
+        page.evaluate = AsyncMock(return_value={"w": 1440, "h": 900})
+        page.wait_for_timeout = AsyncMock()
+        config = SimpleNamespace(max_steps=3, viewport_width=1440, viewport_height=900,
+                                 humanization_profile=Mock(), humanization_seed=None, discovery_preference="browse", curious_browsing=False)
+        gateway = SimpleNamespace(complete_json=AsyncMock(side_effect=[
+            {"action": "wait", "seconds": 5, "memory": "截图看到 Alpha 键盘，已完成浏览；下一件需要不同名称"},
+            {"action": "finish", "status": "blocked", "reason": "仍需另外两件"},
+        ]))
+        with patch("tracecart_common.visual_engine.observe_page", new=AsyncMock(return_value=self.observation)) as observe, \
+                patch("tracecart_common.visual_engine.create_async_humanized_input", new=AsyncMock()), \
+                patch("tracecart_common.visual_engine.execute_action", new=AsyncMock()), \
+                patch("tracecart_common.visual_engine._page_signature", new=AsyncMock(return_value="same")):
+            await run_visual_loop(page, self.case, config, gateway, self.recorder)
+        self.assertIn("Alpha 键盘", gateway.complete_json.await_args_list[-1].kwargs["user"])
+        self.assertIn("工作笔记", gateway.complete_json.await_args_list[-1].kwargs["user"])
+        self.assertTrue(all(not call.kwargs["include_text"] for call in observe.await_args_list))
+
+    async def test_visual_can_visit_cart_without_forced_add_first(self):
+        page = Mock()
+        page.evaluate = AsyncMock(return_value={"w": 1440, "h": 900})
+        page.wait_for_timeout = AsyncMock()
+        config = SimpleNamespace(max_steps=2, viewport_width=1440, viewport_height=900,
+                                 humanization_profile=Mock(), humanization_seed=None, discovery_preference="browse", curious_browsing=False)
+        observation = PageObservation(b"png", "", "商品", "https://shop.test/product/alpha",
+                                      (SimpleNamespace(index=1, name="购物车", role="link"),))
+        gateway = SimpleNamespace(complete_json=AsyncMock(side_effect=[
+            {"action": "click_element", "index": 1},
+            {"action": "finish", "status": "blocked", "reason": "检查购物车后继续判断"},
+        ]))
+        with patch("tracecart_common.visual_engine.observe_page", new=AsyncMock(return_value=observation)), \
+                patch("tracecart_common.visual_engine.create_async_humanized_input", new=AsyncMock()), \
+                patch("tracecart_common.visual_engine.execute_action", new=AsyncMock()) as execute, \
+                patch("tracecart_common.visual_engine._page_signature", new=AsyncMock(return_value="same")):
+            await run_visual_loop(page, self.case, config, gateway, self.recorder)
+        execute.assert_awaited_once()
+
+    def test_registry_has_distinct_modes_and_content_versions(self):
+        self.assertEqual(len(AGENTS), 4)
+        self.assertEqual(len({spec.engine for spec in AGENTS.values()}), 4)
+        self.assertEqual(len({spec.perception for spec in AGENTS.values()}), 4)
+        self.assertEqual(len({runner_version(subtype) for subtype in AGENTS}), 4)
+        self.assertEqual(AGENTS["ai.multi_agent"].topology, "planner_executor_reviewer")
+
+    def test_batch_respects_selected_implementation_without_multiplying_runs(self):
+        from collect_batch import build_cases
+        for subtype in AGENTS:
+            cases = build_cases(0, 5, "script.playwright_human", subtype)
+            self.assertEqual(len(cases), 5)
+            self.assertEqual({case["subtype"] for case in cases}, {subtype})
+            self.assertEqual({case["scenario"] for case in cases}, {"compare", "purchase", "coupon", "recovery_network", "recovery_stock"})
+
+    def test_workflow_plan_is_bounded_and_four_goals_stay_independent(self):
+        for malformed in ({}, {"steps": []}, {"steps": [""]}, {"steps": ["x"] * 9}):
+            with self.assertRaises(ValueError):
+                _plan_steps(malformed)
+        prompts = {kind: task_prompt(SimpleNamespace(task_type=kind, prompt="用户目标"))
+                   for kind in ("compare", "purchase", "coupon", "recovery")}
+        self.assertEqual(len(set(prompts.values())), 4)
+        self.assertNotIn("收货人", prompts["compare"])
+        self.assertIn("至少 5 秒", prompts["compare"])
+        self.assertIn("保持现有订单", prompts["recovery"])
+

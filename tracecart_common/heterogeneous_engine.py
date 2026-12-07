@@ -1,0 +1,260 @@
+"""基于真实页面的语义、工作流和多 Agent 执行器。
+
+仅向模型提供页面可见内容及自己的动作记录；后台校验、来源和故障计划不进入规划。
+三种模式共享协议和网关，但有独立的感知、决策状态与角色调用链。
+"""
+from __future__ import annotations
+
+import json
+from typing import Any
+from urllib.parse import urlsplit
+
+from .browser_actions import execute_action, validate_action
+from .managed_runtime import EngineResult
+from .goal_progress import CompareProgress
+from .human_input import create_async_humanized_input
+from .observations import observe_page, observation_prompt
+from .prompts import SYSTEM_POLICY, VISUAL_ACTION_PROTOCOL, task_prompt
+
+
+SEMANTIC_ACTIONS = {
+    "click_element", "hover_element", "fill_element", "select_element",
+    "type", "keypress", "scroll", "wait", "finish",
+}
+SEMANTIC_PROTOCOL = """只输出一个 JSON 动作，不输出 Markdown。
+可用：click_element/hover_element(index)，fill_element(index,text)，
+select_element(index,label)，type(text)，keypress(keys)，scroll(delta_x,delta_y)，
+wait(seconds)，finish(status=succeeded|failed|blocked,reason)。
+index 来自本次页面可见元素清单，不是坐标或历史清单编号。"""
+PLAN_POLICY = """你是购物工作流规划者。根据任务及可见页面制定精简可执行的子目标。
+只输出 {"action":"plan","steps":["子目标1","子目标2"]}，最多8项。
+这是子目标而非猜测页面按钮；执行者将自行选择实际动作。不要声称尚未执行的目标已经完成。"""
+NEXT_GOAL_POLICY = """你是购物任务规划者。分析页面及实际动作记录，给执行者一个当前子目标。
+只输出 {"action":"plan","goal":"当前子目标"}。不要直接执行，也不要假定点击成功。"""
+REVIEW_POLICY = """你是独立购物结果复核者，不执行动作。依据任务、当前页面及动作记录审查执行者的完成主张。
+只输出 {"action":"review","approved":true或false,"reason":"依据或缺失内容"}。
+比较须实际三件不同商品满足浏览条件；购买须明确支付成功；选券须核对最大券；恢复须完成实际恢复购买。
+不能仅因为执行者声称成功就批准；无法确认时返回false。"""
+
+
+def _plan_steps(value: dict[str, Any]) -> list[str]:
+    steps = value.get("steps")
+    if not isinstance(steps, list) or not 1 <= len(steps) <= 8:
+        raise ValueError("workflow planner must return 1..8 steps")
+    if any(not isinstance(step, str) or not step.strip() or len(step) > 600 for step in steps):
+        raise ValueError("workflow subgoals must be nonempty bounded text")
+    return [step.strip() for step in steps]
+
+
+def _public_view_key(observation: Any) -> str:
+    """只比较公开可见内容、控件状态与位置，不查询业务或采集真值。"""
+    return json.dumps([observation.url, observation.title, observation.visible_text,
+                       [(item.dom_index, item.role, item.name, getattr(item, "state", ""), item.x, item.y)
+                        for item in observation.elements]], ensure_ascii=False)
+
+
+def _action_intent(action: Any, observation: Any) -> str:
+    values = dict(action.values)
+    if "index" in values:
+        target = next((item for item in observation.elements if item.index == values["index"]), None)
+        if target is not None:
+            values["target"] = [target.dom_index, target.role, target.name]
+            values.pop("index", None)
+    return json.dumps([action.action, values], ensure_ascii=False, sort_keys=True)
+
+
+def _temporary_retry(action: Any, observation: Any) -> bool:
+    """明确的暂时故障重试不按普通无效点击阻断，仍由任务总时限约束。"""
+    if action.action != "click_element":
+        return False
+    target = next((item for item in observation.elements if item.index == action.values.get("index")), None)
+    return bool(target and any(word in target.name for word in ("重试", "继续支付", "重新支付", "确认支付"))
+                and any(word in observation.visible_text for word in ("网络", "连接", "超时", "稍后", "暂时")))
+
+
+async def run_heterogeneous_loop(page: Any, case: Any, config: Any, gateway: Any,
+                                 recorder: Any, *, mode: str) -> EngineResult:
+    if mode not in {"semantic", "hybrid", "multi"}:
+        raise ValueError(f"unknown engine mode: {mode}")
+    history: list[str] = []
+    comparison = CompareProgress()
+    workflow: list[str] = []
+    workflow_planned = False
+    phase = 0
+    visual_fallback = False
+    actions = 0
+    failures = 0
+    goal = task_prompt(case, config.discovery_preference, curious_browsing=config.curious_browsing)
+    human = await create_async_humanized_input(
+        page, profile=config.humanization_profile, seed=config.humanization_seed,
+    )
+    try:
+        size = await page.evaluate("() => ({ w: window.innerWidth, h: window.innerHeight })")
+        viewport_width, viewport_height = int(size["w"]), int(size["h"])
+        if viewport_width < 1 or viewport_height < 1:
+            raise ValueError("invalid viewport")
+    except Exception:
+        viewport_width, viewport_height = config.viewport_width, config.viewport_height
+    last_page_facts = ""
+    seen_pages: dict[str, str] = {}
+    waits: dict[str, float] = {}
+    current_goal = ""
+    goal_path = ""
+    goal_step = 0
+    replan = False
+    previous_view = None
+    previous_intent = None
+    unchanged_repetitions = 0
+    for step in range(1, config.max_steps + 1):
+        recorder.progress(step, actions)
+        # 语义臂根本不截图；混合臂仅在动作失败或定位困难时启用图像。
+        use_image = mode == "multi" or (mode == "hybrid" and visual_fallback)
+        observation = await observe_page(
+            page, include_text=True, include_interactables=True,
+            annotate_screenshot=use_image, capture_screenshot=use_image,
+        )
+        recorder.observation(observation, step)
+        view_key = _public_view_key(observation)
+        if previous_view is not None and view_key == previous_view and previous_intent is not None:
+            unchanged_repetitions += 1
+            history.append(f"工具反馈：上一动作后页面文字、可见控件与状态均未变化，连续{unchanged_repetitions}次。已选规格无需反复点击；若目标入口当前不可见，请滚动或换可见路径。明确的临时错误可合理重试。")
+            if unchanged_repetitions >= 2:
+                replan = True
+        else:
+            unchanged_repetitions = 0
+        if case.task_type == "compare":
+            comparison.observe(observation)
+        # 网关每次调用独立上下文，必须显式保存先前看见的商品与结果。
+        # 仅使用可见观察，不读取服务端 product_view 或隐藏任务计数。
+        parsed = urlsplit(observation.url)
+        path = parsed.path + (f"?{parsed.query}" if parsed.query else "")
+        page_facts = f"页面 {observation.title}，路径 {path}，可见内容：{observation.visible_text[:6000]}"
+        if page_facts != last_page_facts:
+            history.append(f"观察记录：{page_facts[:1200]}")
+            last_page_facts = page_facts
+        seen_pages[path] = page_facts
+        if len(seen_pages) > 8:
+            oldest = next(iter(seen_pages))
+            del seen_pages[oldest]
+            waits.pop(oldest, None)
+        # 先前事实先呈现，当前页面及本轮编号最后呈现，避免旧编号污染下一动作。
+        memory = "\n".join(f"{facts[:1200]}\n本执行器在该页已完成的显式等待：{waits.get(key, 0):g} 秒"
+                           for key, facts in seen_pages.items() if key != path)
+        own_progress = comparison.describe() if case.task_type == "compare" else ""
+        context = (f"{goal}\n\n此前可见页面记忆（不是当前状态，旧编号不可使用）：\n{memory}\n\n"
+                   + observation_prompt(observation, history, own_progress))
+        image = observation.screenshot if use_image else None
+        if mode == "hybrid" and not workflow_planned:
+            plan = await gateway.complete_json(system=f"{SYSTEM_POLICY}\n{PLAN_POLICY}", user=context, role="workflow_planner")
+            workflow = _plan_steps(plan)
+            workflow_planned = True
+            phase = 0
+            recorder.event("workflow_plan", steps=workflow)
+        if mode == "multi":
+            # 规划按页面/阶段推进，避免每次点击都重复规划而耗尽300秒。
+            if not current_goal or goal_path != path or step - goal_step >= 4 or replan:
+                plan = await gateway.complete_json(system=f"{SYSTEM_POLICY}\n{NEXT_GOAL_POLICY}", user=context, role="planner")
+                next_goal = plan.get("goal")
+                if not isinstance(next_goal, str) or not next_goal.strip():
+                    raise ValueError("planner returned no goal")
+                current_goal, goal_path, goal_step, replan = next_goal[:600], path, step, False
+                recorder.event("role_call", role="planner", step=step)
+            context += f"\n规划者当前子目标：{current_goal}"
+            context += '\n子目标已完成但整体任务仍未完成时，可输出 {"action":"advance","reason":"依据"} 请求下一阶段规划。'
+        elif mode == "hybrid":
+            if phase < len(workflow):
+                context += f"\n当前工作流子目标 {phase + 1}/{len(workflow)}：{workflow[phase]}"
+                context += '\n当前子目标已完成时可输出 {"action":"advance","reason":"可见完成依据"}；整个任务完成才finish。'
+            else:
+                context += "\n工作流子目标均已报告完成。核对当前页面和实际记录，满足全任务条件才finish；仍有不足就继续实际操作。"
+            if not use_image:
+                context += '\n当前文字和元素不足以定位时，可输出 {"action":"inspect_visual"} 获取下一步截图。'
+        protocol = VISUAL_ACTION_PROTOCOL if use_image else SEMANTIC_PROTOCOL
+        raw = await gateway.complete_json(system=f"{SYSTEM_POLICY}\n{protocol}", user=context, image_png=image, role="executor")
+        recorder.event("role_call", role="executor", step=step, image=use_image)
+        if mode == "multi" and raw.get("action") == "advance":
+            history.append(f"执行者报告子目标完成：{str(raw.get('reason', ''))[:600]}")
+            replan = True
+            continue
+        if mode == "hybrid" and not use_image and raw.get("action") == "inspect_visual":
+            visual_fallback = True
+            continue
+        if mode == "hybrid" and raw.get("action") == "advance":
+            reason = str(raw.get("reason", ""))[:600]
+            if phase < len(workflow):
+                history.append(f"子目标 {workflow[phase]}：执行者报告完成，依据 {reason}")
+                phase += 1
+            else:
+                history.append("工作流已走完，不再接受advance；请核对任务完成条件或继续操作")
+            continue
+        try:
+            action = validate_action(raw, viewport_width, viewport_height)
+            if not use_image and action.action not in SEMANTIC_ACTIONS:
+                raise ValueError("coordinate actions require visual observation")
+        except (ValueError, TypeError, KeyError) as exc:
+            history.append(f"动作无效：{type(exc).__name__}，请依据当前元素重新选择")
+            failures += 1
+            visual_fallback = mode == "hybrid"
+            recorder.event("invalid_model_action", step=step, error_type=type(exc).__name__)
+            continue
+        if action.finished:
+            if case.task_type == "compare" and action.values["status"] == "succeeded":
+                comparison.observe(observation)
+                rejected = comparison.rejection()
+                if rejected:
+                    history.append(rejected)
+                    recorder.event("goal_self_check", step=step, accepted=False)
+                    continue
+            if mode == "multi" and action.values["status"] == "succeeded":
+                # 复核者有独立系统角色，只看可见依据，不接触服务端真值。
+                review = await gateway.complete_json(
+                    system=f"{SYSTEM_POLICY}\n{REVIEW_POLICY}",
+                    user=f"{context}\n执行者主张：{action.values['reason']}",
+                    image_png=image,
+                    role="reviewer",
+                )
+                approved = review.get("approved") is True
+                reason = str(review.get("reason", ""))[:600]
+                recorder.event("role_call", role="reviewer", step=step, approved=approved)
+                if not approved:
+                    history.append(f"独立复核未通过：{reason}；请补充实际操作或如实报告阻塞")
+                    replan = True
+                    continue
+            return EngineResult(action.values["status"], action.values["reason"], step, actions, action.values["reason"])
+        intent = _action_intent(action, observation)
+        if (action.action not in {"wait", "type", "keypress"} and unchanged_repetitions >= 2
+                and intent == previous_intent and not _temporary_retry(action, observation)):
+            history.append("该动作已连续执行且没有可见进展，本次不再重复；请根据当前任务滚动寻找入口或选择不同操作。")
+            recorder.event("repeated_action_blocked", step=step, action=action.action)
+            visual_fallback = mode == "hybrid"
+            continue
+        if intent != previous_intent:
+            unchanged_repetitions = 0
+        previous_view = view_key if action.action != "wait" else None
+        previous_intent = intent if action.action != "wait" else None
+        recorder.event("agent_action", step=step, action=action.action, values=action.values)
+        try:
+            await execute_action(page, action, observation.elements, human)
+            actions += 1
+            target_name = next((item.name for item in observation.elements if item.index == action.values.get("index")), "")
+            detail = f"控件 {target_name}" if target_name else "页面操作"
+            if action.action == "select_element": detail += f"，选择 {action.values['label']}"
+            if action.action in {"fill_element", "type"}: detail += f"，输入 {len(action.values['text'])} 个字符"
+            history.append(f"步骤 {step}: {action.action} {detail} 已执行；结果以下次页面观察为准。历史编号不适用。")
+            if action.action == "wait":
+                waits[path] = waits.get(path, 0) + action.values["seconds"]
+                history.append(f"等待记录：已在页面 {observation.title}（{path}）实际等待 {action.values['seconds']} 秒")
+            failures = 0
+            visual_fallback = False
+        except Exception as exc:
+            failures += 1
+            history.append(f"步骤 {step}: {action.action} -> {str(exc)[:180] if isinstance(exc, ValueError) else type(exc).__name__}，需要按本轮控件类型与编号重新选择")
+            recorder.event("action_error", step=step, error_type=type(exc).__name__)
+            visual_fallback = mode == "hybrid"
+            replan = True
+            if mode == "hybrid" and failures >= 2:
+                workflow = []
+                workflow_planned = False
+        # 限制上下文增长；当前任务目标和工作流状态始终独立保留。
+        history = history[-40:]
+    return EngineResult("failed", "max_steps", config.max_steps, actions)
