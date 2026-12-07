@@ -26,6 +26,10 @@ SEMANTIC_PROTOCOL = """只输出一个 JSON 动作，不输出 Markdown。
 select_element(index,label)，type(text)，keypress(keys)，scroll(delta_x,delta_y)，
 wait(seconds)，finish(status=succeeded|failed|blocked,reason)。
 index 来自本次页面可见元素清单，不是坐标或历史清单编号。"""
+SEMANTIC_VIEWPORT_POLICY = """操作前核对「本轮可交互元素」。它列出当前视口可操作的控件；页面正文可以包含视口外的文字，只用来理解页面。
+给 click_element、hover_element、fill_element 或 select_element 的 index 必须取自当轮列表，写成整数。例：本轮 E27 确实是目标按钮时，输出 {"action":"click_element","index":27}。
+如果当前需要的按钮只在正文里出现，或当前列表没有该按钮，先滚动再观察。例如商品和规格已确认，需要购买却找不到「立即购买」或「加入购物车」的编号时，下一动作是 {"action":"scroll","delta_x":0,"delta_y":320}。滚动后重新查找入口，只使用新观察里的编号。
+已选中的规格无需再选；选择规格后若购买入口仍不在列表，继续寻找入口。工具提示编号不存在、动作被拦或页面无进展时，重新核对当前列表：目标不在列表就滚动，目标已在列表就按当前名称和状态选择。合理的支付重试以页面实际出现的重试入口为准。"""
 PLAN_POLICY = """你是购物工作流规划者。根据任务及可见页面制定精简可执行的子目标。
 只输出 {"action":"plan","steps":["子目标1","子目标2"]}，最多8项。
 这是子目标而非猜测页面按钮；执行者将自行选择实际动作。不要声称尚未执行的目标已经完成。"""
@@ -170,6 +174,8 @@ async def run_heterogeneous_loop(page: Any, case: Any, config: Any, gateway: Any
             if not use_image:
                 context += '\n当前文字和元素不足以定位时，可输出 {"action":"inspect_visual"} 获取下一步截图。'
         protocol = VISUAL_ACTION_PROTOCOL if use_image else SEMANTIC_PROTOCOL
+        if mode == "semantic":
+            protocol = f"{protocol}\n{SEMANTIC_VIEWPORT_POLICY}"
         raw = await gateway.complete_json(system=f"{SYSTEM_POLICY}\n{protocol}", user=context, image_png=image, role="executor")
         recorder.event("role_call", role="executor", step=step, image=use_image)
         if mode == "multi" and raw.get("action") == "advance":
