@@ -26,7 +26,7 @@ def checkout_prompt() -> str:
     address = "，".join(profile[key] for key in ("province", "city", "district", "detail"))
     method = choose_payment()
     return (
-        f"结算使用本次仿真资料：收货人 {profile['recipient']}、手机号 {profile['phone']}、地址 {address}。"
+        f"结算请使用以下收货信息：收货人 {profile['recipient']}、手机号 {profile['phone']}、地址 {address}。"
         "手机号和详细地址逐字照填。提交前核对省、市、区和完整门牌。换购或重试时继续使用这份资料。"
         f"进入支付中心后，在可用时选择「{method}」；如遇支付失败，按页面重试同一个订单。"
         "支付中等待结果，看到支付成功后结束。"
