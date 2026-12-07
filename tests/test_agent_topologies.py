@@ -40,6 +40,7 @@ class AgentTopologyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.actions, 1)
         self.assertTrue(all(not call.kwargs["capture_screenshot"] for call in observe.await_args_list))
         self.assertTrue(all(call.kwargs["image_png"] is None for call in gateway.complete_json.await_args_list))
+        self.assertIn("页面正文可以包含视口外的文字", gateway.complete_json.await_args_list[0].kwargs["system"])
         self.assertIs(execute.await_args.args[3], self.human)
 
     async def test_hybrid_plans_then_uses_image_only_after_action_error(self):
@@ -56,6 +57,7 @@ class AgentTopologyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([call.kwargs["capture_screenshot"] for call in observe.await_args_list], [False, True, False])
         calls = gateway.complete_json.await_args_list
         self.assertIn("工作流规划者", calls[0].kwargs["system"])
+        self.assertIn("将滚动查找写入相应子目标", calls[0].kwargs["system"])
         for call in calls[:2]:
             self.assertIn("先核对当前可见的商品列表", call.kwargs["system"])
             self.assertIn("找不到时，才考虑输入并提交搜索", call.kwargs["system"])
@@ -63,6 +65,10 @@ class AgentTopologyTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("不为了自由浏览离开购物车或结算", call.kwargs["user"])
             self.assertIn("可选分支", call.kwargs["user"])
         self.assertEqual(calls[2].kwargs["image_png"], b"png")
+        self.assertIn("页面正文可以包含视口外的文字", calls[1].kwargs["system"])
+        self.assertIn("目标入口不在本轮列表时，先滚动寻找", calls[1].kwargs["user"])
+        self.assertIn("截图只显示当前视口", calls[2].kwargs["system"])
+        self.assertIn('{"action":"scroll","delta_x":0,"delta_y":320}', calls[2].kwargs["system"])
         self.assertIn("当前工作流子目标", calls[1].kwargs["user"])
 
     async def test_multi_reviewer_rejects_then_executor_continues(self):
@@ -81,6 +87,8 @@ class AgentTopologyTests(unittest.IsolatedAsyncioTestCase):
         systems = [call.kwargs["system"] for call in gateway.complete_json.await_args_list]
         self.assertEqual(sum("独立购物结果复核者" in system for system in systems), 2)
         self.assertEqual(sum("购物任务规划者" in system for system in systems), 2)
+        self.assertEqual(sum("先把滚动查找入口作为子目标" in system for system in systems), 2)
+        self.assertTrue(all("截图只显示当前视口" not in system for system in systems))
         self.assertIn("尚缺第三件", gateway.complete_json.await_args_list[3].kwargs["user"])
 
     async def test_semantic_observation_does_not_capture_screenshot(self):

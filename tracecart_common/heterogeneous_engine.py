@@ -29,11 +29,16 @@ index 来自本次页面可见元素清单，不是坐标或历史清单编号�
 SEMANTIC_VIEWPORT_POLICY = """操作前核对「本轮可交互元素」。它列出当前视口可操作的控件；页面正文可以包含视口外的文字，只用来理解页面。
 给 click_element、hover_element、fill_element 或 select_element 的 index 必须取自当轮列表，写成整数。例：本轮 E27 确实是目标按钮时，输出 {"action":"click_element","index":27}。
 如果当前需要的按钮只在正文里出现，或当前列表没有该按钮，先滚动再观察。例如商品和规格已确认，需要购买却找不到「立即购买」或「加入购物车」的编号时，下一动作是 {"action":"scroll","delta_x":0,"delta_y":320}。滚动后重新查找入口，只使用新观察里的编号。
-已选中的规格无需再选；选择规格后若购买入口仍不在列表，继续寻找入口。工具提示编号不存在、动作被拦或页面无进展时，重新核对当前列表：目标不在列表就滚动，目标已在列表就按当前名称和状态选择。合理的支付重试以页面实际出现的重试入口为准。"""
+已选中的规格无需再选；选择规格后若购买入口仍不在列表，继续寻找入口。工具提示编号不存在、动作被拦或页面无进展时，重新核对当前列表：目标不在列表就滚动，目标已在列表就按当前名称和状态选择。
+滚动后若文字和控件均未变化，检查当前可见的弹窗、抽屉或其他入口，避免一直朝同一方向滚动。合理的支付重试以页面实际出现的重试入口为准。"""
+HYBRID_SCREENSHOT_POLICY = """截图只显示当前视口。只点击截图中能明确识别的目标；如果目标有本轮编号，优先使用该编号。
+如果商品和规格已确认，但截图里没有看到「立即购买」或「加入购物车」，下一动作是 {"action":"scroll","delta_x":0,"delta_y":320}，随后从新观察里寻找入口。正文提到按钮也不能证明它在首屏；不要猜坐标、重复选规格或反复点击没有反馈的区域。"""
 PLAN_POLICY = """你是购物工作流规划者。根据任务及可见页面制定精简可执行的子目标。
 只输出 {"action":"plan","steps":["子目标1","子目标2"]}，最多8项。
+页面正文可能包含视口外的控件文字。规划购买或结算时，先找出当前视口可操作的入口；列表里没有所需入口时，将滚动查找写入相应子目标。
 这是子目标而非猜测页面按钮；执行者将自行选择实际动作。不要声称尚未执行的目标已经完成。"""
 NEXT_GOAL_POLICY = """你是购物任务规划者。分析页面及实际动作记录，给执行者一个当前子目标。
+正文中的按钮名称不代表当前可以点击。所需购买或结算入口不在本轮控件列表时，先把滚动查找入口作为子目标；找到了再推进下一阶段。
 只输出 {"action":"plan","goal":"当前子目标"}。不要直接执行，也不要假定点击成功。"""
 REVIEW_POLICY = """你是独立购物结果复核者，不执行动作。依据任务、当前页面及动作记录审查执行者的完成主张。
 只输出 {"action":"review","approved":true或false,"reason":"依据或缺失内容"}。
@@ -172,9 +177,12 @@ async def run_heterogeneous_loop(page: Any, case: Any, config: Any, gateway: Any
             else:
                 context += "\n工作流子目标均已报告完成。核对当前页面和实际记录，满足全任务条件才finish；仍有不足就继续实际操作。"
             if not use_image:
-                context += '\n当前文字和元素不足以定位时，可输出 {"action":"inspect_visual"} 获取下一步截图。'
+                context += ('\n目标入口不在本轮列表时，先滚动寻找。若当前视口里的控件用途仍无法从文字判断，'
+                            '可输出 {"action":"inspect_visual"} 查看截图。')
         protocol = VISUAL_ACTION_PROTOCOL if use_image else SEMANTIC_PROTOCOL
-        if mode == "semantic":
+        if mode == "hybrid" and use_image:
+            protocol = f"{protocol}\n{HYBRID_SCREENSHOT_POLICY}"
+        elif not use_image:
             protocol = f"{protocol}\n{SEMANTIC_VIEWPORT_POLICY}"
         raw = await gateway.complete_json(system=f"{SYSTEM_POLICY}\n{protocol}", user=context, image_png=image, role="executor")
         recorder.event("role_call", role="executor", step=step, image=use_image)
