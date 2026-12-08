@@ -9,5 +9,6 @@ __pycache__/
 /script-playwright-qa-results.json
 /human_browser/
 /local-platform.mjs
+/docker-runner/
 /启动人类实验.cmd
 
