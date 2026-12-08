@@ -305,6 +305,29 @@ def _select_cascading(page: Page, h: HumanInput, field: str, label: str) -> None
     h.select_option(locator, label=label)
 
 
+def advance_checkout(page: Page, h: HumanInput | StockInput, button_name: str, heading_name: str) -> None:
+    button = page.locator(".checkout-section .step-actions").get_by_role("button", name=button_name, exact=True)
+    heading = page.locator(".checkout-section").get_by_role("heading", name=heading_name, exact=True)
+    click_failure = ""
+    for _ in range(2):
+        if heading.is_visible():
+            return
+        button.or_(heading).first.wait_for(state="visible", timeout=5_000)
+        if heading.is_visible():
+            return
+        result = h.click(button)
+        if result is not None and not result.success:
+            click_failure = result.reason
+        try:
+            heading.wait_for(state="visible", timeout=2_500)
+            return
+        except PlaywrightTimeoutError:
+            if not button.is_visible():
+                break
+    detail = f" ({click_failure})" if click_failure else ""
+    raise RuntimeError(f"Checkout did not advance from {button_name} to {heading_name}{detail}")
+
+
 def checkout(page: Page, h: HumanInput, profile: dict, use_max_coupon: bool = False) -> bool:
     for field in ("recipient", "phone", "province", "city", "district", "detail"):
         locator = page.locator(f'[data-address-field="{field}"]')
@@ -324,16 +347,16 @@ def checkout(page: Page, h: HumanInput, profile: dict, use_max_coupon: bool = Fa
                 locator.fill(value)
             else:
                 raise RuntimeError(f"Checkout {field} did not accept the selected value")
-    h.click(page.get_by_role("button", name="选择配送方式"))
-    standard = page.locator('.delivery-options label', has_text="标准配送")
-    if not standard.is_visible():
-        # Re-read the visible form once if the first click did not advance.
-        if page.get_by_role("button", name="选择配送方式").is_visible():
-            h.click(page.get_by_role("button", name="选择配送方式"))
-    standard.wait_for()
+    advance_checkout(page, h, "选择配送方式", "配送方式")
+    standard = page.locator(".delivery-options").get_by_role("radio", name=re.compile(r"^标准配送"))
+    standard.wait_for(state="visible")
     h.idle(h.rng.uniform(0.9, 1.4))
-    h.click(standard)
-    h.click(page.get_by_role("button", name="优惠与选项"))
+    delivery = h.click(standard)
+    if delivery is not None and not delivery.success and not standard.is_checked():
+        delivery.raise_for_failure()
+    if not standard.is_checked():
+        raise RuntimeError("Checkout did not select standard delivery")
+    advance_checkout(page, h, "优惠与选项", "优惠与其他选项")
     h.idle(h.rng.uniform(0.9, 1.4))
     if use_max_coupon:
         coupons = page.locator(".coupon-options label")
@@ -346,7 +369,7 @@ def checkout(page: Page, h: HumanInput, profile: dict, use_max_coupon: bool = Fa
         if len(amounts) < 2:
             raise RuntimeError("Assigned coupons are missing")
         h.click(coupons.nth(max(amounts)[1]))
-    h.click(page.get_by_role("button", name="确认订单", exact=True))
+    advance_checkout(page, h, "确认订单", "确认订单")
     h.idle(h.rng.uniform(0.9, 1.4))
     h.click(page.get_by_role("button", name="提交订单并支付"))
     try:

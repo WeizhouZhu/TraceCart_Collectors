@@ -433,7 +433,7 @@ class HumanInput:
                 {"x": x, "y": y},
             ))
         except Exception:
-            return True
+            return False
 
     def _pick_point(self, box: dict) -> Point:
         width, height = box["width"], box["height"]
@@ -456,10 +456,22 @@ class HumanInput:
                 break
         if point is None:
             point = (box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+        point = self.quantise(*point)
+        if not self._hits(locator, *point) or not locator.is_enabled():
+            return MovementResult(False, point, self.position, 0.0, 0, "target not actionable")
         width = min(box["width"], box["height"], 80.0)
-        return self._click_at(
+        result = self._move_to(
             point[0], point[1], speed=speed, target_width=max(width, 16.0),
         )
+        if not result.success:
+            return result
+        if not self._hits(locator, *point) or not locator.is_enabled():
+            return replace(result, success=False, reason="target changed after pointer movement")
+        try:
+            self.click_here()
+        except Exception as exc:
+            return replace(result, success=False, reason=type(exc).__name__)
+        return result
 
     def hover(self, locator, *, speed: float | None = None) -> MovementResult:
         box = self._visible_box(locator)

@@ -1,12 +1,84 @@
 """局部裁剪/遮挡的离线真实DOM验证，不连接商城或模型网关。"""
 import os
+import re
 import unittest
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 from tracecart_common.observations import _visible_interactables
 
 
 @unittest.skipUnless(os.environ.get("TRACECART_LOCAL_DOM_TEST") == "1", "explicit offline DOM browser check")
 class ViewportGeometryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_wheel_recovers_an_offscreen_purchase_control_for_all_dom_modes(self):
+        from playwright.async_api import async_playwright
+        from tracecart_common.config import RunnerConfig
+        from tracecart_common.heterogeneous_engine import run_heterogeneous_loop
+
+        async def next_action(**kwargs):
+            if kwargs["role"] == "workflow_planner":
+                return {"steps": ["寻找购买入口"]}
+            if kwargs["role"] == "planner":
+                return {"goal": "寻找购买入口"}
+            if kwargs["role"] == "reviewer":
+                return {"approved": True, "reason": "已打开结算"}
+            observation = kwargs["user"].split("本轮可交互元素")[-1]
+            if page.url.endswith("#checkout"):
+                return {"action": "finish", "status": "succeeded", "reason": "已打开结算"}
+            purchase = re.search(r"E(\d+) \[link\] 立即购买", observation)
+            return {"action": "click_element", "index": int(purchase[1]) if purchase else 1}
+
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(channel="chrome", headless=True)
+            for mode in ("semantic", "hybrid", "multi"):
+                with self.subTest(mode=mode):
+                    page = await browser.new_page(viewport={"width": 1000, "height": 600})
+                    await page.set_content("""
+                        <button class="selected">标准版</button>
+                        <div style="height:690px"></div><a href="#checkout">立即购买</a>
+                    """)
+                    config = RunnerConfig("https://shop.test", "test-key", "test-model",
+                                          max_steps=10, humanization_seed=9)
+                    recorder = Mock()
+                    result = await run_heterogeneous_loop(
+                        page, SimpleNamespace(task_type="purchase", prompt="购买商品"), config,
+                        SimpleNamespace(complete_json=AsyncMock(side_effect=next_action)), recorder, mode=mode,
+                    )
+                    self.assertEqual(result.status, "succeeded")
+                    self.assertTrue(page.url.endswith("#checkout"))
+                    event = "semantic_recovery_scroll" if mode == "semantic" else "agent_recovery_scroll"
+                    recorder.event.assert_any_call(event, step=4, delta_y=320)
+                    await page.close()
+            await browser.close()
+
+    async def test_visual_scroll_recovers_after_out_of_view_coordinates(self):
+        from playwright.async_api import async_playwright
+        from tracecart_common.config import RunnerConfig
+        from tracecart_common.visual_engine import run_visual_loop
+
+        async def next_action(**kwargs):
+            self.assertTrue(kwargs["image_png"])
+            if page.url.endswith("#cart"):
+                return {"action": "finish", "status": "blocked", "reason": "已进入购物车"}
+            box = await page.get_by_role("link", name="购物车").bounding_box()
+            return {"action": "click", "x": int(box["x"] + box["width"] / 2), "y": int(box["y"] + box["height"] / 2)}
+
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(channel="chrome", headless=True)
+            page = await browser.new_page(viewport={"width": 1000, "height": 600})
+            await page.set_content('<div style="height:690px"></div><a href="#cart">购物车</a>')
+            config = RunnerConfig("https://shop.test", "test-key", "test-model",
+                                  max_steps=8, humanization_seed=9)
+            recorder = Mock()
+            result = await run_visual_loop(
+                page, SimpleNamespace(task_type="recovery_stock", prompt="缺货时同类换购"), config,
+                SimpleNamespace(complete_json=AsyncMock(side_effect=next_action)), recorder,
+            )
+            self.assertEqual(result.reason, "已进入购物车")
+            self.assertTrue(page.url.endswith("#cart"))
+            recorder.event.assert_any_call("agent_recovery_scroll", step=2, delta_y=320)
+            await browser.close()
+
     async def test_checkout_observation_does_not_click_cart_undo_after_render(self):
         from playwright.async_api import async_playwright
         from tracecart_common.browser_actions import execute_action, validate_action

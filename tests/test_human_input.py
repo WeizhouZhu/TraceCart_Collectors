@@ -3,7 +3,7 @@ import random
 import inspect
 import unittest
 from dataclasses import fields
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from tracecart_common.browser_actions import AgentAction, execute_action
 from tracecart_common.config import RunnerConfig
@@ -137,6 +137,17 @@ class HumanizationProfileTests(unittest.TestCase):
         result = driver.move_to(driver.position[0] + 8, driver.position[1] + 4, speed=4)
         self.assertFalse(result.success)
         self.assertEqual(result.reason, "RuntimeError")
+
+    def test_click_does_not_press_when_target_moves_under_the_pointer(self):
+        driver = HumanInput(FakePage(), seed=9)
+        locator = Mock()
+        locator.bounding_box.return_value = {"x": 300, "y": 250, "width": 40, "height": 30}
+        locator.evaluate.side_effect = [True, True, False]
+        with patch.object(driver, "click_here") as press:
+            result = driver.click(locator, speed=4)
+        self.assertFalse(result.success)
+        self.assertEqual(result.reason, "target changed after pointer movement")
+        press.assert_not_called()
 
     def test_agent_config_reads_shared_input_contract(self):
         env = {

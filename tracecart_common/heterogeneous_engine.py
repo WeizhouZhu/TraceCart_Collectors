@@ -14,7 +14,7 @@ from .managed_runtime import EngineResult
 from .goal_progress import CompareProgress
 from .human_input import create_async_humanized_input
 from .observations import observe_page, observation_prompt
-from .prompts import SYSTEM_POLICY, VISUAL_ACTION_PROTOCOL, task_prompt
+from .prompts import SYSTEM_POLICY, VISUAL_ACTION_PROTOCOL, stock_error_visible, task_prompt, viewport_guidance
 
 
 SEMANTIC_ACTIONS = {
@@ -30,6 +30,7 @@ SEMANTIC_VIEWPORT_POLICY = """操作前核对「本轮可交互元素」。它�
 给 click_element、hover_element、fill_element 或 select_element 的 index 必须取自当轮列表，写成整数。例：本轮 E27 确实是目标按钮时，输出 {"action":"click_element","index":27}。
 如果当前需要的按钮只在正文里出现，或当前列表没有该按钮，先滚动再观察。例如商品和规格已确认，需要购买却找不到「立即购买」或「加入购物车」的编号时，下一动作是 {"action":"scroll","delta_x":0,"delta_y":320}。滚动后重新查找入口，只使用新观察里的编号。
 已选中的规格无需再选；选择规格后若购买入口仍不在列表，继续寻找入口。工具提示编号不存在、动作被拦或页面无进展时，重新核对当前列表：目标不在列表就滚动，目标已在列表就按当前名称和状态选择。
+搜索框可以直接用 fill_element 输入商品名，输入后按 Enter 或选择实际出现的搜索建议，聚焦后无需再次点击。填写地址时，按省、市、区的顺序操作，只给本轮相应的 select 编号传入其列出的选项。已正确选中的省、市保留；区县或详细地址未显示时向下滚动查找。
 滚动后若文字和控件均未变化，检查当前可见的弹窗、抽屉或其他入口，避免一直朝同一方向滚动。合理的支付重试以页面实际出现的重试入口为准。"""
 HYBRID_SCREENSHOT_POLICY = """截图只显示当前视口。只点击截图中能明确识别的目标；如果目标有本轮编号，优先使用该编号。
 如果商品和规格已确认，但截图里没有看到「立即购买」或「加入购物车」，下一动作是 {"action":"scroll","delta_x":0,"delta_y":320}，随后从新观察里寻找入口。正文提到按钮也不能证明它在首屏；不要猜坐标、重复选规格或反复点击没有反馈的区域。"""
@@ -114,6 +115,11 @@ async def run_heterogeneous_loop(page: Any, case: Any, config: Any, gateway: Any
     previous_view = None
     previous_intent = None
     unchanged_repetitions = 0
+    blocked_intent = None
+    recovery_scrolls = 0
+    recovery_page = None
+    stock_seen = False
+    stock_visible = False
     for step in range(1, config.max_steps + 1):
         recorder.progress(step, actions)
         # 语义臂根本不截图；混合臂仅在动作失败或定位困难时启用图像。
@@ -127,16 +133,32 @@ async def run_heterogeneous_loop(page: Any, case: Any, config: Any, gateway: Any
         if previous_view is not None and view_key == previous_view and previous_intent is not None:
             unchanged_repetitions += 1
             history.append(f"工具反馈：上一动作后页面文字、可见控件与状态均未变化，连续{unchanged_repetitions}次。已选规格无需反复点击；若目标入口当前不可见，请滚动或换可见路径。明确的临时错误可合理重试。")
-            if unchanged_repetitions >= 2:
+            if unchanged_repetitions == 2:
                 replan = True
         else:
             unchanged_repetitions = 0
+        if view_key != previous_view:
+            blocked_intent = None
+        page_state = (observation.url, observation.visible_text)
+        if page_state != recovery_page:
+            recovery_page = page_state
+            recovery_scrolls = 0
         if case.task_type == "compare":
             comparison.observe(observation)
         # 网关每次调用独立上下文，必须显式保存先前看见的商品与结果。
         # 仅使用可见观察，不读取服务端 product_view 或隐藏任务计数。
         parsed = urlsplit(observation.url)
         path = parsed.path + (f"?{parsed.query}" if parsed.query else "")
+        new_stock_error = case.task_type in {"recovery_stock", "recovery"} and stock_error_visible(
+            parsed.path, observation.visible_text,
+        )
+        if new_stock_error and not stock_visible:
+            stock_seen = True
+            replan = True
+            if mode == "hybrid":
+                workflow_planned = False
+            recorder.event("visible_stock_error", step=step)
+        stock_visible = new_stock_error
         page_facts = f"页面 {observation.title}，路径 {path}，可见内容：{observation.visible_text[:6000]}"
         if page_facts != last_page_facts:
             history.append(f"观察记录：{page_facts[:1200]}")
@@ -150,6 +172,10 @@ async def run_heterogeneous_loop(page: Any, case: Any, config: Any, gateway: Any
         memory = "\n".join(f"{facts[:1200]}\n本执行器在该页已完成的显式等待：{waits.get(key, 0):g} 秒"
                            for key, facts in seen_pages.items() if key != path)
         own_progress = comparison.describe() if case.task_type == "compare" else ""
+        if stock_visible:
+            own_progress = "当前已看到库存不足。放弃原商品的本次结算，通过可见购物车入口移除或取消选中缺货行，再选择同类有货替代品。重填地址或重复提交原商品不能恢复。"
+        elif stock_seen:
+            own_progress = "先前页面已显示库存不足。保留已经完成的购物车清理和选品进度；只为有货替代品继续填写结算资料并支付。"
         context = (f"{goal}\n\n此前可见页面记忆（不是当前状态，旧编号不可使用）：\n{memory}\n\n"
                    + observation_prompt(observation, history, own_progress))
         image = observation.screenshot if use_image else None
@@ -161,7 +187,7 @@ async def run_heterogeneous_loop(page: Any, case: Any, config: Any, gateway: Any
             recorder.event("workflow_plan", steps=workflow)
         if mode == "multi":
             # 规划按页面/阶段推进，避免每次点击都重复规划而耗尽300秒。
-            if not current_goal or goal_path != path or step - goal_step >= 4 or replan:
+            if not current_goal or goal_path != path or step - goal_step >= 8 or replan:
                 plan = await gateway.complete_json(system=f"{SYSTEM_POLICY}\n{NEXT_GOAL_POLICY}", user=context, role="planner")
                 next_goal = plan.get("goal")
                 if not isinstance(next_goal, str) or not next_goal.strip():
@@ -180,6 +206,8 @@ async def run_heterogeneous_loop(page: Any, case: Any, config: Any, gateway: Any
                 context += ('\n目标入口不在本轮列表时，先滚动寻找。若当前视口里的控件用途仍无法从文字判断，'
                             '可输出 {"action":"inspect_visual"} 查看截图。')
         protocol = VISUAL_ACTION_PROTOCOL if use_image else SEMANTIC_PROTOCOL
+        if use_image:
+            protocol = f"{protocol}\n{viewport_guidance(viewport_width, viewport_height)}"
         if mode == "hybrid" and use_image:
             protocol = f"{protocol}\n{HYBRID_SCREENSHOT_POLICY}"
         elif not use_image:
@@ -206,10 +234,14 @@ async def run_heterogeneous_loop(page: Any, case: Any, config: Any, gateway: Any
             if not use_image and action.action not in SEMANTIC_ACTIONS:
                 raise ValueError("coordinate actions require visual observation")
         except (ValueError, TypeError, KeyError) as exc:
-            history.append(f"动作无效：{type(exc).__name__}，请依据当前元素重新选择")
+            history.append(f"动作无效：{str(exc)[:150]}。请依据当前视口换一个操作。")
             failures += 1
             visual_fallback = mode == "hybrid"
+            if failures == 2:
+                replan = True
             recorder.event("invalid_model_action", step=step, error_type=type(exc).__name__)
+            if failures >= 4:
+                return EngineResult("blocked", "invalid_actions", step, actions)
             continue
         if action.finished:
             if case.task_type == "compare" and action.values["status"] == "succeeded":
@@ -235,17 +267,35 @@ async def run_heterogeneous_loop(page: Any, case: Any, config: Any, gateway: Any
                     replan = True
                     continue
             return EngineResult(action.values["status"], action.values["reason"], step, actions, action.values["reason"])
-        intent = _action_intent(action, observation)
-        if (action.action not in {"wait", "type", "keypress"} and unchanged_repetitions >= 2
+        bounded_wait = action.action == "wait" and case.task_type == "compare" and not comparison.needs_dwell()
+        intent = "compare_wait_without_dwell" if bounded_wait else _action_intent(action, observation)
+        track_intent = bounded_wait or action.action not in {"wait", "type", "keypress"}
+        if (track_intent and unchanged_repetitions >= 2
                 and intent == previous_intent and not _temporary_retry(action, observation)):
-            history.append("该动作已连续执行且没有可见进展，本次不再重复；请根据当前任务滚动寻找入口或选择不同操作。")
             recorder.event("repeated_action_blocked", step=step, action=action.action)
-            visual_fallback = mode == "hybrid"
-            continue
-        if intent != previous_intent:
-            unchanged_repetitions = 0
-        previous_view = view_key if action.action != "wait" else None
-        previous_intent = intent if action.action != "wait" else None
+            if blocked_intent != intent:
+                history.append("该动作已连续执行且没有可见进展，本次不再重复；请根据当前任务滚动寻找入口或选择不同操作。")
+                visual_fallback = mode == "hybrid"
+                if mode == "hybrid" and recovery_scrolls == 0:
+                    workflow_planned = False
+                blocked_intent = intent
+                continue
+            if recovery_scrolls == 2:
+                return EngineResult("blocked", "no_visible_progress", step, actions)
+            # Inspect another part of the same page using ordinary wheel input.
+            direction = -1 if action.action == "scroll" and action.values["delta_y"] > 0 else 1
+            delta_y = direction * (-1 if recovery_scrolls else 1) * 320
+            recovery_scrolls += 1
+            action = validate_action({"action": "scroll", "delta_x": 0, "delta_y": delta_y},
+                                     viewport_width, viewport_height)
+            recovery_event = "semantic_recovery_scroll" if mode == "semantic" else "agent_recovery_scroll"
+            recorder.event(recovery_event, step=step, delta_y=delta_y)
+            history.append("重复动作仍无进展，已改用滚轮寻找其他可见控件。请按滚动后的本轮观察操作。")
+        else:
+            if intent != previous_intent:
+                unchanged_repetitions = 0
+            previous_view = view_key if action.action != "wait" or bounded_wait else None
+            previous_intent = intent if previous_view is not None else None
         recorder.event("agent_action", step=step, action=action.action, values=action.values)
         try:
             await execute_action(page, action, observation.elements, human)
@@ -265,8 +315,9 @@ async def run_heterogeneous_loop(page: Any, case: Any, config: Any, gateway: Any
             history.append(f"步骤 {step}: {action.action} -> {str(exc)[:180] if isinstance(exc, ValueError) else type(exc).__name__}，需要按本轮控件类型与编号重新选择")
             recorder.event("action_error", step=step, error_type=type(exc).__name__)
             visual_fallback = mode == "hybrid"
-            replan = True
-            if mode == "hybrid" and failures >= 2:
+            if failures == 2:
+                replan = True
+            if mode == "hybrid" and failures == 2:
                 workflow = []
                 workflow_planned = False
         # 限制上下文增长；当前任务目标和工作流状态始终独立保留。

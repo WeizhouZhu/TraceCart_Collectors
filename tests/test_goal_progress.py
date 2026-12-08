@@ -24,7 +24,40 @@ class GoalProgressTests(unittest.TestCase):
   progress.observe(SimpleNamespace(url='https://store.test/product/one',title='one'))
   self.assertIsNotNone(progress.rejection())
 
+ def test_current_detail_guidance_moves_on_after_measured_dwell(self):
+  now = [0.0]
+  progress = CompareProgress(lambda: now[0])
+  detail = SimpleNamespace(url="https://store.test/product/one", title="商品一")
+  progress.observe(detail)
+  self.assertTrue(progress.needs_dwell())
+  self.assertIn("当前详情仍需浏览", progress.describe())
+  now[0] = 5
+  progress.observe(detail)
+  self.assertFalse(progress.needs_dwell())
+  self.assertIn("打开尚未达标的不同商品详情", progress.describe())
+
 class GoalGuardIntegrationTests(unittest.IsolatedAsyncioTestCase):
+ async def test_changing_wait_duration_does_not_extend_a_stalled_comparison_list(self):
+  request_count = 0
+
+  async def respond(*, role, **_):
+   nonlocal request_count
+   if role == "workflow_planner":
+    return {"steps": ["打开不同商品"]}
+   request_count += 1
+   return {"action": "wait", "seconds": 1 + request_count % 2}
+
+  observation = PageObservation(b"", "分类商品", "分类", "https://store.test/search")
+  gateway = SimpleNamespace(complete_json=AsyncMock(side_effect=respond))
+  with patch("tracecart_common.heterogeneous_engine.observe_page", new=AsyncMock(return_value=observation)), \
+       patch("tracecart_common.heterogeneous_engine.execute_action", new=AsyncMock()) as execute:
+   config = RunnerConfig("https://store.test", "test-key", "test-model", max_steps=120)
+   result = await run_heterogeneous_loop(Mock(), SimpleNamespace(task_type="compare", prompt="比较三件"),
+                                         config, gateway, Mock(), mode="hybrid")
+  self.assertEqual(result.reason, "no_visible_progress")
+  self.assertEqual(request_count, 6)
+  self.assertEqual([call.args[1].action for call in execute.await_args_list], ["wait", "wait", "scroll", "scroll"])
+
  async def test_list_only_success_claim_is_not_accepted_by_actor(self):
   gateway=SimpleNamespace(complete_json=AsyncMock(return_value={'action':'finish','status':'succeeded','reason':'列表看到三件'}))
   observation=PageObservation(b'', '三件列表商品', '分类', 'https://store.test/search')

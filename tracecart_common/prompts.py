@@ -71,7 +71,8 @@ TASK_INSTRUCTIONS["recovery_network"] = """先按任务正文购买指定原商�
 错误消失或创建订单都不算完成。无法恢复才如实报告阻塞。"""
 TASK_INSTRUCTIONS["recovery_stock"] = """先尝试购买任务指定的原商品一件并提交结算。
 只有页面明确显示该商品库存不足，才进入购物车移除或取消选中缺货行，再选择任务指定同一大类的另一件有货商品一件。
-记住缺货原商品和选定的替代品。移除后不要点击“撤销”或把原商品重新加入；若结算已显示正确替代品，就继续当前表单。
+记住缺货原商品和选定的替代品。若错误出现在订单确认页，停止重复提交或回头重填地址；通过可见购物车入口处理缺货行。
+移除后不要点击“撤销”或把原商品重新加入；若结算已显示正确替代品，就继续当前表单。
 按实际界面从地址推进到配送、优惠、确认订单；不要点回已完成的配送信息。提交前再次核对只选中了替代品。
 只结算有货替代品，避免旧缺货商品仍被勾选而持续报错。替代品仍须完成在线支付，看到成功结果才结束。
 不得把找到替代品、加入购物车或点击提交当作支付成功。"""
@@ -128,6 +129,15 @@ VISUAL_ACTION_PROTOCOL = """每一步只输出一个 JSON 对象，不要输出 
 每次笔记应保留仍有用的先前事实；不要把计划当已完成。后续只保留最近一次笔记，仍需用新截图核对。
 坐标以截图左上角为原点。当前页面状态不明确时先 wait 或谨慎滚动；不要在同一步返回多个动作。"""
 
+
+def viewport_guidance(width: int, height: int) -> str:
+    return (f"本轮截图视口为 {width}×{height} CSS 像素；x 须在 0–{width - 1}，"
+            f"y 须在 0–{height - 1}。有可见编号则优先用编号；目标不在截图内时先滚动，禁止猜视口外坐标。")
+
+
+def stock_error_visible(path: str, text: str) -> bool:
+    return path in {"/checkout", "/cart"} and "库存不足" in text
+
 def stage_guidance(
     case: CaseSpec, url: str, visible_text: str, visited_products: list[str], cart_adds: int = 0,
 ) -> str:
@@ -156,9 +166,9 @@ def stage_guidance(
             )
     if "/checkout" in url:
         hints.append(
-            "当前在结算页。用 fill_element 填写收货人、手机号和详细地址三个文本框，"
-            "用 select_element 依次选择省份、城市、区县；完成后向下滚动寻找“下一步/继续”按钮。"
-            "提交前确认每个必填项都已实际填写（占位灰色文字不算已填）。"
+            "当前在结算页。先核对截图中的当前阶段和错误提示。只有在配送信息阶段才用 fill_element 填写未填或报错的收货人、手机号和详细地址，"
+            "用 select_element 按省、市、区顺序选择。占位灰色文字不算已填。继续前向下滚动寻找当前步骤的按钮；"
+            "已填正确的字段和已完成的步骤不用重复操作。"
         )
         hints.append("按当前任务需要完成配送、优惠及订单确认；创建订单后仍须继续支付，直到页面明确显示支付成功。")
     if "/cart" in url and any(marker in visible_text for marker in ("购物车还是空的", "0 种商品")):

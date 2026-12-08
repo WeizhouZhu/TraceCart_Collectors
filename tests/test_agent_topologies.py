@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 from tracecart_common.agent_registry import AGENTS
 from tracecart_common.heterogeneous_engine import run_heterogeneous_loop, _plan_steps
-from tracecart_common.observations import PageObservation, observe_page
+from tracecart_common.observations import InteractiveElement, PageObservation, observe_page
 from tracecart_common.prompts import task_prompt
 from tracecart_common.v2 import runner_version
 from tracecart_common.visual_engine import run_visual_loop
@@ -131,6 +131,83 @@ class AgentTopologyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.status, "succeeded")
         self.assertEqual(gateway.complete_json.await_count, 3)
         self.assertIn("工作流子目标均已报告完成", gateway.complete_json.await_args_list[-1].kwargs["user"])
+
+    async def test_repeated_hybrid_and_multi_actions_recover_without_continually_replanning(self):
+        for mode in ("hybrid", "multi"):
+            with self.subTest(mode=mode):
+                variant = InteractiveElement(1, 0, "button", "标准版", 50, 50)
+                buy = InteractiveElement(2, 1, "link", "立即购买", 50, 80)
+                product = PageObservation(b"png", "商品详情", "商品", "https://shop.test/product/a", (variant,))
+                scrolled = PageObservation(b"png", product.visible_text, product.title, product.url, (variant, buy))
+                executor_actions = iter([{"action": "click_element", "index": 1}] * 4 + [
+                    {"action": "click_element", "index": 2},
+                    {"action": "finish", "status": "succeeded", "reason": "完成购买"},
+                ])
+
+                async def respond(*, role, **_):
+                    if role == "workflow_planner":
+                        return {"action": "plan", "steps": ["从可见入口进入结算"]}
+                    if role == "planner":
+                        return {"action": "plan", "goal": "从可见入口进入结算"}
+                    if role == "reviewer":
+                        return {"approved": True, "reason": "已核对"}
+                    return next(executor_actions)
+
+                gateway = SimpleNamespace(complete_json=AsyncMock(side_effect=respond))
+                self.config.max_steps = 6
+                with patch("tracecart_common.heterogeneous_engine.observe_page", new=AsyncMock(side_effect=[product] * 4 + [scrolled] * 2)), \
+                        patch("tracecart_common.heterogeneous_engine.execute_action", new=AsyncMock()) as execute:
+                    result = await run_heterogeneous_loop(
+                        Mock(), SimpleNamespace(task_type="purchase", prompt="购买商品"),
+                        self.config, gateway, self.recorder, mode=mode,
+                    )
+                self.assertEqual(result.status, "succeeded")
+                self.assertEqual([x.args[1].action for x in execute.await_args_list],
+                                 ["click_element", "click_element", "scroll", "click_element"])
+                self.assertEqual(sum(x.kwargs["role"] in {"workflow_planner", "planner"}
+                                     for x in gateway.complete_json.await_args_list), 2)
+
+    async def test_visible_stock_error_invalidates_the_checkout_workflow(self):
+        case = SimpleNamespace(task_type="recovery_stock", prompt="缺货时同类换购")
+        checkout = PageObservation(b"", "提交订单并支付", "确认订单", "https://shop.test/checkout")
+        fault = PageObservation(b"", "商品库存不足，请选择其他商品", "确认订单", checkout.url)
+        cart = PageObservation(b"", "购物车", "购物车", "https://shop.test/cart")
+        gateway = SimpleNamespace(complete_json=AsyncMock(side_effect=[
+            {"action": "plan", "steps": ["提交原商品订单"]},
+            {"action": "click_element", "index": 1},
+            {"action": "plan", "steps": ["取消原商品", "选择替代商品并付款"]},
+            {"action": "click_element", "index": 2},
+            {"action": "finish", "status": "blocked", "reason": "已进入购物车"},
+        ]))
+        with patch("tracecart_common.heterogeneous_engine.observe_page", new=AsyncMock(side_effect=[checkout, fault, cart])), \
+                patch("tracecart_common.heterogeneous_engine.execute_action", new=AsyncMock()):
+            await run_heterogeneous_loop(Mock(), case, self.config, gateway, self.recorder, mode="hybrid")
+        requests = gateway.complete_json.await_args_list
+        self.assertNotIn("当前已看到库存不足", requests[0].kwargs["user"])
+        self.assertIn("当前已看到库存不足", requests[2].kwargs["user"])
+        self.assertIn("当前工作流子目标 1/2：取消原商品", requests[3].kwargs["user"])
+        self.assertIn("先前页面已显示库存不足", requests[4].kwargs["user"])
+
+    async def test_visual_recovers_from_coordinates_outside_actual_viewport(self):
+        page = Mock()
+        page.evaluate = AsyncMock(return_value={"w": 1475, "h": 703})
+        page.wait_for_timeout = AsyncMock()
+        outside = {"action": "click", "x": 600, "y": 790}
+        gateway = SimpleNamespace(complete_json=AsyncMock(side_effect=[
+            outside, outside, {"action": "click", "x": 600, "y": 500},
+            {"action": "finish", "status": "blocked", "reason": "已找到购物车入口"},
+        ]))
+        with patch("tracecart_common.visual_engine.observe_page", new=AsyncMock(return_value=self.observation)), \
+                patch("tracecart_common.visual_engine.create_async_humanized_input", new=AsyncMock()), \
+                patch("tracecart_common.visual_engine.execute_action", new=AsyncMock()) as execute, \
+                patch("tracecart_common.visual_engine._page_signature", new=AsyncMock(return_value="same")):
+            result = await run_visual_loop(page, SimpleNamespace(task_type="recovery_stock", prompt="缺货时同类换购"),
+                                           self.config, gateway, self.recorder)
+        requests = gateway.complete_json.await_args_list
+        self.assertIn("y 须在 0–702", requests[0].kwargs["system"])
+        self.assertIn("outside the viewport", requests[1].kwargs["user"])
+        self.assertEqual([call.args[1].action for call in execute.await_args_list], ["scroll", "click"])
+        self.assertEqual(result.reason, "已找到购物车入口")
 
     async def test_visual_retains_model_notes_without_dom_text(self):
         page = Mock()
