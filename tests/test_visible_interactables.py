@@ -10,6 +10,42 @@ from tracecart_common.observations import _visible_interactables
 
 @unittest.skipUnless(os.environ.get("TRACECART_LOCAL_DOM_TEST") == "1", "explicit offline DOM browser check")
 class ViewportGeometryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_cart_observation_waits_for_drawer_controls(self):
+        from playwright.async_api import async_playwright
+        from tracecart_common.observations import observe_page
+
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(channel="chrome", headless=True)
+            page = await browser.new_page()
+            await page.set_content("""
+                <button aria-label="关闭购物车" style="position:fixed;inset:0"></button>
+                <aside hidden style="position:fixed;right:0;top:0;width:250px;background:white">
+                  <button aria-label="关闭">×</button>
+                  <button>删除商品</button><a href="/cart">查看购物车</a>
+                </aside>
+            """)
+            self.assertEqual([item.name for item in await _visible_interactables(page)], ["关闭购物车"])
+            await page.evaluate("() => { setTimeout(() => document.querySelector('aside').hidden = false, 100); }")
+            observed = await observe_page(page, include_text=True, include_interactables=True, capture_screenshot=False)
+            self.assertIn("删除商品", [item.name for item in observed.elements])
+            self.assertIn("查看购物车", [item.name for item in observed.elements])
+            await browser.close()
+
+    async def test_product_image_link_uses_name_and_public_product_path(self):
+        from playwright.async_api import async_playwright
+
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(channel="chrome", headless=True)
+            page = await browser.new_page()
+            await page.route("https://shop.test/search", lambda route: route.fulfill(
+                content_type="text/html; charset=utf-8",
+                body='<a href="/product/a?variant=1"><img alt="商品甲" width="50" height="40"></a>',
+            ))
+            await page.goto("https://shop.test/search")
+            elements = await _visible_interactables(page)
+            self.assertEqual([(item.name, item.product_path) for item in elements], [("商品甲", "/product/a")])
+            await browser.close()
+
     async def test_wheel_recovers_an_offscreen_purchase_control_for_all_dom_modes(self):
         from playwright.async_api import async_playwright
         from tracecart_common.config import RunnerConfig

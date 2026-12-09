@@ -47,14 +47,15 @@ def validate_action(value: dict[str, Any], width: int, height: int) -> AgentActi
         if status not in {"succeeded", "failed", "blocked"}:
             raise ValueError("invalid finish status")
         cleaned.update(status=status, reason=_text(value.get("reason", ""), 300, allow_empty=True))
-    elif name in {"click_element", "hover_element"}:
-        cleaned["index"] = _bounded_int(value.get("index", 0), 1, 90)
-    elif name == "fill_element":
-        cleaned.update(index=_bounded_int(value.get("index", 0), 1, 90),
-                       text=_text(value.get("text"), 1000))
-    elif name == "select_element":
-        cleaned.update(index=_bounded_int(value.get("index", 0), 1, 90),
-                       label=_text(value.get("label"), 200))
+    elif name in {"click_element", "hover_element", "fill_element", "select_element"}:
+        index = value.get("index")
+        if type(index) is not int or not 1 <= index <= 90:
+            raise ValueError("控件编号必须是本轮显示的 1 到 90 之间的整数")
+        cleaned["index"] = index
+        if name == "fill_element":
+            cleaned["text"] = _text(value.get("text"), 1000)
+        elif name == "select_element":
+            cleaned["label"] = _text(value.get("label"), 200)
     return AgentAction(name, cleaned)
 
 

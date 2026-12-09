@@ -42,6 +42,19 @@ class NoProgressTests(unittest.IsolatedAsyncioTestCase):
   gateway,execute,result=await self.run_case("继续支付", "网络连接暂时失败，请重试")
   self.assertEqual(execute.await_count,3)
 
+ async def test_repeating_completed_address_uses_visible_delivery_button(self):
+  checkout = PageObservation(b"", "配送信息", "结算", "https://shop.test/checkout", (
+   InteractiveElement(1, 0, "textarea", "详细地址 *", 40, 50, "已填写11字符"),
+   InteractiveElement(2, 1, "button", "选择配送方式", 40, 80),
+  ))
+  fill = {"action": "fill_element", "index": 1, "text": "测试路十八号"}
+  end = {"action": "finish", "status": "blocked", "reason": "核对下一步"}
+  _, execute, _ = await self.run_case("详细地址 *", "配送信息", actions=[fill, fill, fill, end],
+                                     observations=[checkout] * 4)
+  executed = [call.args[1] for call in execute.await_args_list]
+  self.assertEqual([action.action for action in executed], ["fill_element", "fill_element", "click_element"])
+  self.assertEqual(executed[-1].values["index"], 2)
+
  async def test_semantic_recovery_scroll_reveals_a_new_action(self):
   original = PageObservation(b"", "商品详情", "商品", "https://shop.test/product/a", (
    InteractiveElement(1, 0, "button", "标准版", 50, 50, "当前选中样式"),))

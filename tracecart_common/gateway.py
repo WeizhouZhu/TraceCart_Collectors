@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import re
 import time
 import threading
 import uuid
@@ -17,6 +18,11 @@ from .config import GatewayConfig
 
 class GatewayError(RuntimeError):
     pass
+
+
+_MALFORMED_ELEMENT_INDEX = re.compile(
+    r'([,{]\s*"index"\s*:\s*)(?:E([1-9]\d{0,1})"?|([1-9]\d{0,1})")(?=\s*[,}])'
+)
 
 
 class GatewayClient:
@@ -98,13 +104,24 @@ class GatewayClient:
                 self._sleep(seconds)
             remaining()
 
+        def add_feedback(feedback: str) -> None:
+            text = payload["messages"][1]["content"]
+            if isinstance(text, list):
+                text[0]["text"] += "\n" + feedback
+            else:
+                payload["messages"][1]["content"] = text + "\n" + feedback
+            request.data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+
         image_ref = self.recorder.artifact(image_png) if self.recorder is not None and image_png else None
         empty_length_retries = 0
         for attempt in range(5):
             try:
                 timeout = min(float(self.config.request_timeout_seconds), remaining())
+                request_content = payload["messages"][1]["content"]
                 record("gateway_request", attempt=attempt, model=self.config.model, messages=[
-                    {"role": "system", "content": system}, {"role": "user", "content": user, "image": image_ref}],
+                    {"role": "system", "content": system},
+                    {"role": "user", "content": request_content[0]["text"] if isinstance(request_content, list) else request_content,
+                     "image": image_ref}],
                     parameters={key: value for key, value in payload.items() if key not in {"model", "messages"}})
                 with self._opener(request, timeout=timeout) as response:
                     body = json.loads(response.read().decode("utf-8"))
@@ -118,11 +135,7 @@ class GatewayClient:
                         reason = "empty_content_at_length" if body["choices"][0].get("finish_reason") == "length" else "empty_or_whitespace_content"
                         record("gateway_retry", attempt=attempt, reason=reason, retry=empty_length_retries)
                         # 向执行模型反馈输出协议错误，不捏造动作；真实重试输入也进入完整归档。
-                        user += "\n上一次响应仅为空白。请根据当前页面给出一个完整有效JSON对象，不输出纯空白。"
-                        if isinstance(content, list): content[0]["text"] = user
-                        else: content = user
-                        payload["messages"][1]["content"] = content
-                        request.data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                        add_feedback("上一次响应仅为空白。请根据当前页面给出一个完整有效JSON对象，不输出纯空白。")
                         pause(0.5 * empty_length_retries)
                         continue
                     raise GatewayError("model returned no JSON content")
@@ -132,6 +145,9 @@ class GatewayClient:
                     return result
                 except (json.JSONDecodeError, GatewayError):
                     if attempt < 4:
+                        if attempt == 0:
+                            add_feedback('上一次响应无法解析为 JSON。只输出完整 JSON 对象；将本轮控件 E14 的编号写作 "index":14。')
+                        record("gateway_retry", attempt=attempt, reason="invalid_action_json")
                         pause(min(1.5 * (attempt + 1), 6.0))
                         continue
                     raise GatewayError("model repeatedly returned invalid action JSON") from None
@@ -157,7 +173,16 @@ class GatewayClient:
             if isinstance(value, dict):
                 return GatewayClient._normalize_action_key(value)
         except json.JSONDecodeError:
-            pass
+            repaired = _MALFORMED_ELEMENT_INDEX.sub(lambda match: match[1] + (match[2] or match[3]), stripped)
+            if repaired != stripped:
+                try:
+                    value = json.loads(repaired)
+                    if isinstance(value, dict) and value.get("action") in {
+                        "click_element", "hover_element", "fill_element", "select_element",
+                    }:
+                        return value
+                except json.JSONDecodeError:
+                    pass
         # Some OpenAI-compatible gateways prepend reasoning or DSML wrappers
         # even in JSON mode. Recover a complete object without accepting prose.
         decoder = json.JSONDecoder()

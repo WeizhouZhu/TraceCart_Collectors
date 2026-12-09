@@ -86,6 +86,18 @@ class CommonTests(unittest.TestCase):
             GatewayClient._parse_json('{"type":"wait","seconds":1}'),
             {"type": "wait", "action": "wait", "seconds": 1},
         )
+
+    def test_gateway_recovers_observed_malformed_element_indices(self):
+        for raw in ('{"action":"click_element","index":19"}',
+                    '{"action":"click_element","index":E19,"memory":"已核对商品"}'):
+            with self.subTest(raw=raw):
+                action = validate_action(GatewayClient._parse_json(raw), 100, 100)
+                self.assertEqual(action.values, {"index": 19})
+
+    def test_element_index_does_not_default_to_another_control(self):
+        for invalid in (None, 0, 91, 1.5, True, "1"):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                validate_action({"action": "click_element", "index": invalid}, 100, 100)
 if __name__ == "__main__":
     unittest.main()
 

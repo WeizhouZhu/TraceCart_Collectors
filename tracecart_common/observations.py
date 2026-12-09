@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import io
 from dataclasses import dataclass
 from typing import Any
@@ -26,6 +27,7 @@ class InteractiveElement:
     y: int
     state: str = ""
     snapshot: str = ""
+    product_path: str = ""
 
 
 @dataclass(frozen=True)
@@ -43,6 +45,12 @@ async def observe_page(
 ) -> PageObservation:
     if include_interactables or annotate_screenshot:
         snapshot = await _read_interactables(page, include_text=include_text)
+        # 抽屉滑入期间，可能先命中遮罩而不是实际的购物车控件。
+        if any(item["name"] == "关闭购物车" for item in snapshot["elements"]) and not any(
+            item["name"] == "关闭" for item in snapshot["elements"]
+        ):
+            await asyncio.sleep(0.22)
+            snapshot = await _read_interactables(page, include_text=include_text)
         elements = tuple(InteractiveElement(**value) for value in snapshot["elements"])
         visible_text, title, url = snapshot["text"], snapshot["title"], snapshot["url"]
     else:
@@ -173,6 +181,11 @@ VISIBLE_INTERACTABLES_SCRIPT = r"""({selector, limit, snapshot, snapshotKey, inc
         const associatedLabel = Array.from(element.labels || []).map(labelCaption).filter(Boolean).join(' ');
         const buttonValue = tag === 'input' && ['button', 'submit', 'reset'].includes(attr('type')) ? attr('value') : '';
         let name = attr('aria-label') || associatedLabel || attr('placeholder') || attr('title') || (textField ? '' : element.innerText) || buttonValue;
+        let product_path = '';
+        if (tag === 'a' && element.pathname.startsWith('/product/') && element.origin === location.origin) {
+            product_path = element.pathname;
+            name ||= element.querySelector('img[alt]')?.alt || '';
+        }
         const states = [];
         if (element.disabled || attr('aria-disabled') === 'true') states.push('不可用');
         for (const key of ['aria-pressed', 'aria-selected', 'aria-checked']) {
@@ -196,7 +209,7 @@ VISIBLE_INTERACTABLES_SCRIPT = r"""({selector, limit, snapshot, snapshotKey, inc
             name = `${name}；选项：${options.join(' | ')}`.slice(0, 500);
         }
         includedElements.push(element);
-        result.push({index: result.length + 1, dom_index: domIndex, role: role.slice(0, 40), name, state: [...new Set(states)].join("；"), snapshot, ...point});
+        result.push({index: result.length + 1, dom_index: domIndex, role: role.slice(0, 40), name, state: [...new Set(states)].join("；"), snapshot, product_path, ...point});
         if (result.length >= limit) break;
     }
     // 有独立可见输入/选择控件时，包装label只作名称，不再占第二个动作目标。

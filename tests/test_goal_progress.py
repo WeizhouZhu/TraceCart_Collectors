@@ -4,7 +4,7 @@ from unittest.mock import AsyncMock,Mock,patch
 from tracecart_common.config import RunnerConfig
 from tracecart_common.goal_progress import CompareProgress
 from tracecart_common.heterogeneous_engine import run_heterogeneous_loop
-from tracecart_common.observations import PageObservation
+from tracecart_common.observations import InteractiveElement, PageObservation
 
 class GoalProgressTests(unittest.TestCase):
  def test_only_three_distinct_detail_stays_complete(self):
@@ -37,6 +37,34 @@ class GoalProgressTests(unittest.TestCase):
   self.assertIn("打开尚未达标的不同商品详情", progress.describe())
 
 class GoalGuardIntegrationTests(unittest.IsolatedAsyncioTestCase):
+ async def test_compare_credits_model_time_and_redirects_repeated_product_link(self):
+  now = [0.0]
+  detail = PageObservation(b"", "商品甲", "商品甲", "https://shop.test/product/a")
+  listing = PageObservation(b"", "同类商品", "列表", "https://shop.test/search", (
+   InteractiveElement(1, 0, "link", "商品甲", 10, 10, product_path="/product/a"),
+   InteractiveElement(2, 1, "link", "商品乙", 30, 10, product_path="/product/b"),
+  ))
+  decision = 0
+
+  async def respond(**_):
+   nonlocal decision
+   decision += 1
+   if decision == 1:
+    now[0] = 5.1
+    return {"action": "keypress", "keys": "Alt+Left"}
+   return {"action": "click_element", "index": 1 if decision == 2 else 2}
+
+  gateway = SimpleNamespace(complete_json=AsyncMock(side_effect=respond))
+  with patch("tracecart_common.heterogeneous_engine.observe_page", new=AsyncMock(side_effect=[detail, listing, listing])), \
+       patch("tracecart_common.heterogeneous_engine.execute_action", new=AsyncMock()) as execute, \
+       patch("tracecart_common.heterogeneous_engine.CompareProgress", return_value=CompareProgress(lambda: now[0])):
+   config = RunnerConfig("https://shop.test", "test-key", "test-model", max_steps=3)
+   await run_heterogeneous_loop(Mock(), SimpleNamespace(task_type="compare", prompt="比较三件"),
+                                config, gateway, Mock(), mode="semantic")
+  self.assertIn("E1 商品甲（已达标）", gateway.complete_json.await_args_list[1].kwargs["user"])
+  self.assertEqual([call.args[1].action for call in execute.await_args_list], ["keypress", "click_element"])
+  self.assertEqual(execute.await_args.args[1].values["index"], 2)
+
  async def test_changing_wait_duration_does_not_extend_a_stalled_comparison_list(self):
   request_count = 0
 

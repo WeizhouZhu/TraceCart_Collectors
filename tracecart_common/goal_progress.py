@@ -22,7 +22,10 @@ class CompareProgress:
             self.titles[key] = observation.title
             self.durations[key] = max(self.durations.get(key, 0.0), now - self.entered)
 
-    def describe(self):
+    def completed_link(self, element):
+        return self.durations.get(unquote(element.product_path), 0.0) >= 5.0
+
+    def describe(self, elements=()):
         details = [f"{self.titles[key]}：本工具实际观察到连续停留{duration:.1f}秒" for key, duration in self.durations.items()]
         if self.needs_dwell():
             next_step = "当前详情仍需浏览，未满5秒前继续查看商品信息或短暂等待。"
@@ -30,6 +33,12 @@ class CompareProgress:
             next_step = "当前页面无需继续等待。通过可见列表、分类或返回入口打开尚未达标的不同商品详情。"
         else:
             next_step = "自己的停留记录已达到三件；核对类别和比较要求后结束。"
+        candidates = [
+            f"E{item.index} {item.name}（{'已达标' if self.completed_link(item) else '尚未达标'}）"
+            for item in elements if item.product_path
+        ]
+        if candidates:
+            next_step += "\n本轮可见商品链接：" + "；".join(candidates)
         return ("你自己的详情页访问记录（列表不计入，未满5秒须继续）：\n"
                 + ("\n".join(details) or "尚无详情页访问") + "\n" + next_step)
 

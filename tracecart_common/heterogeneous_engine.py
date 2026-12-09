@@ -30,7 +30,7 @@ SEMANTIC_VIEWPORT_POLICY = """操作前核对「本轮可交互元素」。它�
 给 click_element、hover_element、fill_element 或 select_element 的 index 必须取自当轮列表，写成整数。例：本轮 E27 确实是目标按钮时，输出 {"action":"click_element","index":27}。
 如果当前需要的按钮只在正文里出现，或当前列表没有该按钮，先滚动再观察。例如商品和规格已确认，需要购买却找不到「立即购买」或「加入购物车」的编号时，下一动作是 {"action":"scroll","delta_x":0,"delta_y":320}。滚动后重新查找入口，只使用新观察里的编号。
 已选中的规格无需再选；选择规格后若购买入口仍不在列表，继续寻找入口。工具提示编号不存在、动作被拦或页面无进展时，重新核对当前列表：目标不在列表就滚动，目标已在列表就按当前名称和状态选择。
-搜索框可以直接用 fill_element 输入商品名，输入后按 Enter 或选择实际出现的搜索建议，聚焦后无需再次点击。填写地址时，按省、市、区的顺序操作，只给本轮相应的 select 编号传入其列出的选项。已正确选中的省、市保留；区县或详细地址未显示时向下滚动查找。
+搜索框可以直接用 fill_element 输入商品名，输入后按 Enter 或选择实际出现的搜索建议，聚焦后无需再次点击。填写地址时，按省、市、区的顺序操作，只给本轮相应的 select 编号传入其列出的选项。已正确选中的省、市、区和已填妥的详细地址保留；所需字段不在本轮列表就滚动寻找。表单填妥后向下滚动找底部「选择配送方式」，不点上方步骤导航，不重复填表。
 滚动后若文字和控件均未变化，检查当前可见的弹窗、抽屉或其他入口，避免一直朝同一方向滚动。合理的支付重试以页面实际出现的重试入口为准。"""
 HYBRID_SCREENSHOT_POLICY = """截图只显示当前视口。只点击截图中能明确识别的目标；如果目标有本轮编号，优先使用该编号。
 如果商品和规格已确认，但截图里没有看到「立即购买」或「加入购物车」，下一动作是 {"action":"scroll","delta_x":0,"delta_y":320}，随后从新观察里寻找入口。正文提到按钮也不能证明它在首屏；不要猜坐标、重复选规格或反复点击没有反馈的区域。"""
@@ -82,6 +82,14 @@ def _temporary_retry(action: Any, observation: Any) -> bool:
                 and any(word in observation.visible_text for word in ("网络", "连接", "超时", "稍后", "暂时")))
 
 
+def _address_next_control(observation: Any):
+    if "配送信息尚未填写完整" in observation.visible_text:
+        return None
+    return next((item for item in observation.elements
+                 if item.role in {"button", "submit"} and item.name == "选择配送方式"
+                 and "不可用" not in item.state), None)
+
+
 async def run_heterogeneous_loop(page: Any, case: Any, config: Any, gateway: Any,
                                  recorder: Any, *, mode: str) -> EngineResult:
     if mode not in {"semantic", "hybrid", "multi"}:
@@ -120,6 +128,8 @@ async def run_heterogeneous_loop(page: Any, case: Any, config: Any, gateway: Any
     recovery_page = None
     stock_seen = False
     stock_visible = False
+    stock_cart_cleared = False
+    skipped_compare_links = set()
     for step in range(1, config.max_steps + 1):
         recorder.progress(step, actions)
         # 语义臂根本不截图；混合臂仅在动作失败或定位困难时启用图像。
@@ -154,11 +164,14 @@ async def run_heterogeneous_loop(page: Any, case: Any, config: Any, gateway: Any
         )
         if new_stock_error and not stock_visible:
             stock_seen = True
+            stock_cart_cleared = False
             replan = True
             if mode == "hybrid":
                 workflow_planned = False
             recorder.event("visible_stock_error", step=step)
         stock_visible = new_stock_error
+        if stock_seen and "购物车还是空的" in observation.visible_text:
+            stock_cart_cleared = True
         page_facts = f"页面 {observation.title}，路径 {path}，可见内容：{observation.visible_text[:6000]}"
         if page_facts != last_page_facts:
             history.append(f"观察记录：{page_facts[:1200]}")
@@ -171,11 +184,18 @@ async def run_heterogeneous_loop(page: Any, case: Any, config: Any, gateway: Any
         # 先前事实先呈现，当前页面及本轮编号最后呈现，避免旧编号污染下一动作。
         memory = "\n".join(f"{facts[:1200]}\n本执行器在该页已完成的显式等待：{waits.get(key, 0):g} 秒"
                            for key, facts in seen_pages.items() if key != path)
-        own_progress = comparison.describe() if case.task_type == "compare" else ""
-        if stock_visible:
-            own_progress = "当前已看到库存不足。放弃原商品的本次结算，通过可见购物车入口移除或取消选中缺货行，再选择同类有货替代品。重填地址或重复提交原商品不能恢复。"
+        own_progress = comparison.describe(observation.elements) if case.task_type == "compare" else ""
+        if stock_cart_cleared:
+            own_progress = "已看到原商品处理后购物车为空。通过可见选购入口选同类替代品，先打开详情并加入或立即购买。找到替代品前无需返回空购物车；进入替代品的结算后继续当前阶段。"
+        elif stock_visible:
+            own_progress = "当前已看到库存不足。打开购物车后，优先处理缺货行或点「查看购物车」进入完整购物车。不要把「关闭购物车」误当作购物车正文入口，也不要重复提交原商品。"
         elif stock_seen:
-            own_progress = "先前页面已显示库存不足。保留已经完成的购物车清理和选品进度；只为有货替代品继续填写结算资料并支付。"
+            own_progress = "先前页面已显示库存不足。如果仍有原商品被选中，先处理该行；看到原商品已移除或已取消选中就继续选购替代品。已选好时，只结算并支付替代品。"
+        address_next = _address_next_control(observation) if parsed.path == "/checkout" else None
+        if address_next:
+            own_progress += f"\n配送信息填妥后点击本轮 E{address_next.index}「选择配送方式」进入下一步；上方步骤标题不是继续按钮。若提交后出现字段提示，只修正提示的字段。"
+        if stock_cart_cleared and parsed.path == "/checkout" and not stock_visible:
+            own_progress += "\n已进入替代品结算。若购物车抽屉遮挡表单，先关闭抽屉，再继续结算。"
         context = (f"{goal}\n\n此前可见页面记忆（不是当前状态，旧编号不可使用）：\n{memory}\n\n"
                    + observation_prompt(observation, history, own_progress))
         image = observation.screenshot if use_image else None
@@ -243,9 +263,22 @@ async def run_heterogeneous_loop(page: Any, case: Any, config: Any, gateway: Any
             if failures >= 4:
                 return EngineResult("blocked", "invalid_actions", step, actions)
             continue
+        if case.task_type == "compare":
+            # 模型在当前详情页作决定的时间也属于实际停留。
+            comparison.observe(observation)
+            if action.action == "click_element" and comparison.current is None and comparison.rejection():
+                target = next((item for item in observation.elements if item.index == action.values["index"]), None)
+                if target and comparison.completed_link(target):
+                    history.append("这个商品详情已达到停留要求。请在同类列表中找其他商品；没有新候选时滚动或换搜索条件。")
+                    recorder.event("comparison_revisit_blocked", step=step)
+                    key = (path, target.product_path)
+                    if key in skipped_compare_links:
+                        action = validate_action({"action": "scroll", "delta_y": 320}, viewport_width, viewport_height)
+                    else:
+                        skipped_compare_links.add(key)
+                        continue
         if action.finished:
             if case.task_type == "compare" and action.values["status"] == "succeeded":
-                comparison.observe(observation)
                 rejected = comparison.rejection()
                 if rejected:
                     history.append(rejected)
@@ -270,6 +303,15 @@ async def run_heterogeneous_loop(page: Any, case: Any, config: Any, gateway: Any
         bounded_wait = action.action == "wait" and case.task_type == "compare" and not comparison.needs_dwell()
         intent = "compare_wait_without_dwell" if bounded_wait else _action_intent(action, observation)
         track_intent = bounded_wait or action.action not in {"wait", "type", "keypress"}
+        if address_next and action.action == "fill_element" and intent == previous_intent and unchanged_repetitions >= 2:
+            target = next((item for item in observation.elements if item.index == action.values["index"]), None)
+            if target and target.name.startswith("详细地址") and target.state.startswith("已填写"):
+                # 同一表单已连续执行该填充却无变化。可见的下一步按钮会校验全部地址字段。
+                action = validate_action({"action": "click_element", "index": address_next.index},
+                                         viewport_width, viewport_height)
+                intent = _action_intent(action, observation)
+                recorder.event("checkout_address_advance", step=step)
+                history.append("已结束反复改写同一详细地址，改用本轮「选择配送方式」校验并推进。")
         if (track_intent and unchanged_repetitions >= 2
                 and intent == previous_intent and not _temporary_retry(action, observation)):
             recorder.event("repeated_action_blocked", step=step, action=action.action)
